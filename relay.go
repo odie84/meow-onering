@@ -29,9 +29,10 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 			"network":  n.network,
 			"security": "tls",
 			"tlsSettings": map[string]interface{}{
-				"serverName":    fmt.Sprintf("onering:%s:%s", n.realHost, n.bugHost),
-				"fingerprint":   "chrome",
-				"alpn":          alpn,
+				"serverName":           fmt.Sprintf("onering:%s:%s", n.realHost, n.bugHost),
+				"verifyPeerCertByName": fmt.Sprintf("%s,%s", n.realHost, n.bugHost),
+				"fingerprint":          "chrome",
+				"alpn":                 alpn,
 			},
 			"sockopt": map[string]interface{}{
 				"mark": 666,
@@ -58,6 +59,7 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 			}
 		case "grpc":
 			stream["grpcSettings"] = map[string]interface{}{
+				"authority":   n.realHost,
 				"serviceName": n.service,
 				"multiMode":   false,
 			}
