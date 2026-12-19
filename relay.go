@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math/big"
@@ -110,7 +112,6 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 		go func(rc net.Conn) {
 			defer rc.Close()
 
-			// 1. Terima handshake TLS 1.3 dari meow-core-bin (ALPN h2 untuk gRPC, http/1.1 untuk WS)
 			clientTLS := tls.Server(rc, serverTLSConfig)
 			if err := clientTLS.HandshakeContext(ctx); err != nil {
 				return
@@ -118,12 +119,12 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 			defer clientTLS.Close()
 
 			negotiatedProto := clientTLS.ConnectionState().NegotiatedProtocol
+			isH2 := negotiatedProto == "h2"
 			alpn := []string{"http/1.1"}
-			if negotiatedProto == "h2" {
+			if isH2 {
 				alpn = []string{"h2"}
 			}
 
-			// 2. Buka koneksi TLS 1.3 baru ke server bugHost dengan SNI = bugHost & ALPN yang sama
 			dialHost := resolveDirectIPv4(ctx, nd.server)
 			targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(nd.port))
 
@@ -145,11 +146,86 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 			}
 			defer remoteTLS.Close()
 
-			// 3. Teruskan stream HTTP/2 gRPC (:authority: realHost) atau WS (Host: realHost) dua arah
+			if isH2 && nd.realHost != "" {
+				proxyH2RewriteAuthority(clientTLS, remoteTLS, fmt.Sprintf("127.0.0.1:%d", nd.localPort), nd.realHost)
+				return
+			}
+
 			errCh := make(chan error, 2)
 			go func() { _, e := io.Copy(remoteTLS, clientTLS); errCh <- e }()
 			go func() { _, e := io.Copy(clientTLS, remoteTLS); errCh <- e }()
 			<-errCh
 		}(rawClient)
 	}
+}
+
+func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, localAuth, realAuth string) {
+	preface := make([]byte, 24)
+	if _, err := io.ReadFull(localConn, preface); err != nil {
+		return
+	}
+	if _, err := remoteConn.Write(preface); err != nil {
+		return
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		_, e := io.Copy(localConn, remoteConn)
+		errCh <- e
+	}()
+
+	go func() {
+		hdr := make([]byte, 9)
+		for {
+			if _, err := io.ReadFull(localConn, hdr); err != nil {
+				errCh <- err
+				return
+			}
+			length := int(hdr[0])<<16 | int(hdr[1])<<8 | int(hdr[2])
+			fType := hdr[3]
+			flags := hdr[4]
+			streamID := binary.BigEndian.Uint32(hdr[5:9])
+			payload := make([]byte, length)
+			if length > 0 {
+				if _, err := io.ReadFull(localConn, payload); err != nil {
+					errCh <- err
+					return
+				}
+			}
+			if fType == 0x1 { // HEADERS frame: ganti literal HPACK :authority 127.0.0.1:1910x -> realAuth
+				payload = rewriteHpackAuthority(payload, localAuth, realAuth)
+				newLen := len(payload)
+				hdr[0] = byte(newLen >> 16)
+				hdr[1] = byte(newLen >> 8)
+				hdr[2] = byte(newLen)
+				binary.BigEndian.PutUint32(hdr[5:9], streamID)
+				hdr[4] = flags
+			}
+			if _, err := remoteConn.Write(hdr); err != nil {
+				errCh <- err
+				return
+			}
+			if len(payload) > 0 {
+				if _, err := remoteConn.Write(payload); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}
+	}()
+
+	<-errCh
+}
+
+func rewriteHpackAuthority(block []byte, localAuth, realAuth string) []byte {
+	// Ganti literal string HPACK tanpa Huffman (0x00|len|bytes) maupun dengan mengganti field :authority
+	oldPlain := append([]byte{byte(len(localAuth))}, []byte(localAuth)...)
+	newPlain := append([]byte{byte(len(realAuth))}, []byte(realAuth)...)
+	if bytes.Contains(block, oldPlain) {
+		return bytes.ReplaceAll(block, oldPlain, newPlain)
+	}
+	// Jika di-encode dengan Huffman oleh h2 Rust, sisipkan HPACK literal without indexing untuk :authority (index 1: 0x01) di awal block
+	// Setelah melewati pad/priority prefix jika ada, kita cukup tulis ulang :authority via HPACK static index 1 (0x01) + plain length
+	prefix := append([]byte{0x01, byte(len(realAuth))}, []byte(realAuth)...)
+	return append(block, prefix...)
 }
