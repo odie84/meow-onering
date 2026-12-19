@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	_ "embed"
 	"encoding/binary"
 	"fmt"
@@ -29,7 +28,6 @@ type relayNode struct {
 	port      int
 	realHost  string
 	bugHost   string
-	isGRPC    bool
 }
 
 func main() {
@@ -67,7 +65,7 @@ func main() {
 				if err := os.WriteFile(patchedCfgPath, []byte(patchedYaml), 0600); err == nil {
 					args[cfgIdx] = patchedCfgPath
 					for _, nd := range nodes {
-						go startSniRelay(ctx, nd)
+						go startTransparentSniRelay(ctx, nd)
 					}
 					time.Sleep(100 * time.Millisecond)
 				}
@@ -105,7 +103,6 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 	lines := strings.Split(yamlText, "\n")
 	inProxies := false
 	type block struct {
-		name  string
 		start int
 		end   int
 		raw   []string
@@ -136,7 +133,7 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 			if cur != nil {
 				blocks = append(blocks, *cur)
 			}
-			cur = &block{name: strings.TrimSpace(m[1]), start: i, end: i, raw: []string{line}}
+			cur = &block{start: i, end: i, raw: []string{line}}
 		} else if cur != nil {
 			cur.end = i
 			cur.raw = append(cur.raw, line)
@@ -149,7 +146,6 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 	reSNI := regexp.MustCompile(`(?i)servername:\s*["']?(onering:[^"'\s\r\n]+)["']?`)
 	reSrv := regexp.MustCompile(`server:\s*["']?([^"'\s\r\n]+)["']?`)
 	rePort := regexp.MustCompile(`port:\s*(\d+)`)
-	reNet := regexp.MustCompile(`network:\s*["']?([^"'\s\r\n]+)["']?`)
 
 	var nodes []relayNode
 	basePort := 19101
@@ -179,10 +175,6 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 				prt = v
 			}
 		}
-		isGRPC := false
-		if m := reNet.FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], "grpc") {
-			isGRPC = true
-		}
 
 		lp := basePort
 		basePort++
@@ -192,10 +184,12 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 			port:      prt,
 			realHost:  realHost,
 			bugHost:   bugHost,
-			isGRPC:    isGRPC,
 		})
 
+		// Biarkan meow-core tetap memakai tls: true & servername: realHost (agar HTTP Host & gRPC :authority otomatis realHost!)
+		// Hanya arahkan server: 127.0.0.1 & port: lp agar SNI-nya ditulis ulang ke bugHost
 		var patchedBlock []string
+		hasSkip := false
 		for _, rLine := range b.raw {
 			trim := strings.TrimSpace(rLine)
 			switch {
@@ -203,14 +197,19 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 				patchedBlock = append(patchedBlock, "    server: 127.0.0.1")
 			case strings.HasPrefix(trim, "port:"):
 				patchedBlock = append(patchedBlock, fmt.Sprintf("    port: %d", lp))
-			case strings.HasPrefix(trim, "tls:"):
-				patchedBlock = append(patchedBlock, "    tls: false")
-			case strings.HasPrefix(trim, "servername:"), strings.HasPrefix(trim, "skip-cert-verify:"), strings.HasPrefix(trim, "client-fingerprint:"), strings.HasPrefix(trim, "alpn:"):
-				continue
+			case strings.HasPrefix(trim, "servername:"):
+				patchedBlock = append(patchedBlock, fmt.Sprintf("    servername: \"%s\"", realHost))
+			case strings.HasPrefix(trim, "skip-cert-verify:"):
+				hasSkip = true
+				patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
 			default:
 				patchedBlock = append(patchedBlock, rLine)
 			}
 		}
+		if !hasSkip {
+			patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
+		}
+
 		head := append([]string{}, lines[:b.start]...)
 		tail := append([]string{}, lines[b.end+1:]...)
 		lines = append(append(head, patchedBlock...), tail...)
@@ -219,7 +218,7 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 	return strings.Join(lines, "\n"), nodes
 }
 
-func startSniRelay(ctx context.Context, nd relayNode) {
+func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", nd.localPort))
 	if err != nil {
 		return
@@ -239,11 +238,6 @@ func startSniRelay(ctx context.Context, nd relayNode) {
 		},
 	}
 
-	alpn := []string{"http/1.1"}
-	if nd.isGRPC {
-		alpn = []string{"h2"}
-	}
-
 	for {
 		clientConn, err := ln.Accept()
 		if err != nil {
@@ -252,7 +246,6 @@ func startSniRelay(ctx context.Context, nd relayNode) {
 		go func(c net.Conn) {
 			defer c.Close()
 
-			// Resolusi IPv4 target agar tidak terkena IPv6 unreachable
 			ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", nd.server)
 			dialHost := nd.server
 			if err == nil && len(ips) > 0 {
@@ -260,77 +253,34 @@ func startSniRelay(ctx context.Context, nd relayNode) {
 			}
 			targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(nd.port))
 
-			rawConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+			remoteConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
 			if err != nil {
 				return
 			}
-			defer rawConn.Close()
+			defer remoteConn.Close()
 
-			spoofConn := &sniSpoofConn{Conn: rawConn, fakeSNI: nd.bugHost}
-			tlsConn := tls.Client(spoofConn, &tls.Config{
-				ServerName:         nd.realHost,
-				InsecureSkipVerify: true,
-				NextProtos:         alpn,
-			})
-			if err := tlsConn.HandshakeContext(ctx); err != nil {
+			// Baca record TLS pertama (ClientHello) dari meow-core dan ganti SNI realHost -> bugHost
+			buf := make([]byte, 8192)
+			n, err := c.Read(buf)
+			if err != nil || n == 0 {
 				return
 			}
-			defer tlsConn.Close()
-
-			var reader io.Reader = c
-			if nd.isGRPC && nd.realHost != "" {
-				reader = &h2AuthorityRewriter{
-					r:         c,
-					localAuth: fmt.Sprintf("127.0.0.1:%d", nd.localPort),
-					realAuth:  nd.realHost,
+			firstPacket := buf[:n]
+			if firstPacket[0] == 0x16 {
+				if rewritten := rewriteClientHelloSNI(firstPacket, nd.bugHost); rewritten != nil {
+					firstPacket = rewritten
 				}
+			}
+			if _, err := remoteConn.Write(firstPacket); err != nil {
+				return
 			}
 
 			errCh := make(chan error, 2)
-			go func() { _, e := io.Copy(tlsConn, reader); errCh <- e }()
-			go func() { _, e := io.Copy(c, tlsConn); errCh <- e }()
+			go func() { _, e := io.Copy(remoteConn, c); errCh <- e }()
+			go func() { _, e := io.Copy(c, remoteConn); errCh <- e }()
 			<-errCh
 		}(clientConn)
 	}
-}
-
-type h2AuthorityRewriter struct {
-	r         io.Reader
-	localAuth string
-	realAuth  string
-}
-
-func (h *h2AuthorityRewriter) Read(p []byte) (int, error) {
-	n, err := h.r.Read(p)
-	if n > 0 && h.localAuth != "" && h.realAuth != "" {
-		// Jika frame HTTP/2 literal memuat authority 127.0.0.1:1910x tanpa kompresi Huffman, ganti ke realHost
-		oldB := []byte(h.localAuth)
-		newB := []byte(h.realAuth)
-		if len(oldB) == len(newB) && bytes.Contains(p[:n], oldB) {
-			replaced := bytes.ReplaceAll(p[:n], oldB, newB)
-			copy(p[:n], replaced)
-		}
-	}
-	return n, err
-}
-
-type sniSpoofConn struct {
-	net.Conn
-	fakeSNI string
-	done    bool
-}
-
-func (s *sniSpoofConn) Write(p []byte) (int, error) {
-	if !s.done && len(p) > 5 && p[0] == 0x16 && p[5] == 0x01 {
-		s.done = true
-		if rewritten := rewriteClientHelloSNI(p, s.fakeSNI); rewritten != nil {
-			if _, err := s.Conn.Write(rewritten); err != nil {
-				return 0, err
-			}
-			return len(p), nil
-		}
-	}
-	return s.Conn.Write(p)
 }
 
 func rewriteClientHelloSNI(record []byte, newSNI string) []byte {
