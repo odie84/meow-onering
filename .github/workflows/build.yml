@@ -12,9 +12,35 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+      - name: Prepare embedded meow binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p embed /tmp/meow-ext
+          if [ ! -f embed/meow-linux-arm64 ]; then
+            FOUND=$(find . -maxdepth 3 -type f -name 'meow-linux-arm64' | head -n1)
+            if [ -n "$FOUND" ]; then
+              cp "$FOUND" embed/meow-linux-arm64
+            else
+              gh release download --repo mrFrok/meow-openwrt --pattern '*aarch64*' -D /tmp/meow-ext || gh release download --repo mrFrok/meow-openwrt --pattern '*arm64*' -D /tmp/meow-ext
+              PKG=$(ls /tmp/meow-ext/* | head -n1)
+              if file "$PKG" | grep -qi 'Debian binary package'; then
+                (cd /tmp/meow-ext && ar x "$PKG" && tar -xf data.tar.*)
+              elif file "$PKG" | grep -qiE 'gzip|tar|xz|zip'; then
+                tar -xf "$PKG" -C /tmp/meow-ext/ || unzip -q "$PKG" -d /tmp/meow-ext/
+              else
+                cp "$PKG" /tmp/meow-ext/meow
+              fi
+              BIN=$(find /tmp/meow-ext -type f -name 'meow' | head -n1)
+              cp "$BIN" embed/meow-linux-arm64
+            fi
+          fi
+          chmod +x embed/meow-linux-arm64
+          file embed/meow-linux-arm64
+          ls -lh main.go embed/meow-linux-arm64
       - name: Build single-binary meow-onering (linux/arm64)
         run: |
-          go mod init meow-onering
+          [ -f go.mod ] || go mod init meow-onering
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o meow-onering-linux-arm64 .
       - uses: actions/upload-artifact@v4
         with:
