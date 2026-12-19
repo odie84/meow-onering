@@ -214,13 +214,24 @@ func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, 
 					frag = frag[:len(frag)-padLen]
 				}
 
-				if fields, err := dec.DecodeFull(frag); err == nil {
+				fields, err := dec.DecodeFull(frag)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "[meow-onering] hpack decode err: %v\n", err)
+				} else {
 					encBuf.Reset()
+					hasAuth := false
 					for _, hf := range fields {
 						if hf.Name == ":authority" {
 							hf.Value = realAuth
+							hasAuth = true
+						}
+						if hf.Name == "user-agent" {
+							hf.Value = "grpc-go/1.65.0"
 						}
 						_ = enc.WriteField(hf)
+					}
+					if !hasAuth {
+						_ = enc.WriteField(hpack.HeaderField{Name: ":authority", Value: realAuth})
 					}
 					payload = encBuf.Bytes()
 					flags &^= (0x08 | 0x20)
