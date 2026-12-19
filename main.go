@@ -24,7 +24,6 @@ type relayNode struct {
 	port      int
 	realHost  string
 	bugHost   string
-	isGRPC    bool
 }
 
 func main() {
@@ -78,7 +77,7 @@ func main() {
 					args[cfgIdx] = patchedCfgPath
 					if !isTest {
 						for _, nd := range nodes {
-							go startOneringRelay(ctx, nd)
+							go startTransparentSniRelay(ctx, nd)
 						}
 						time.Sleep(150 * time.Millisecond)
 					}
@@ -161,7 +160,6 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 	reSNI := regexp.MustCompile(`(?i)servername:\s*["']?(onering:[^"'\s\r\n]+)["']?`)
 	reSrv := regexp.MustCompile(`server:\s*["']?([^"'\s\r\n]+)["']?`)
 	rePort := regexp.MustCompile(`port:\s*(\d+)`)
-	reNet := regexp.MustCompile(`network:\s*["']?([^"'\s\r\n]+)["']?`)
 
 	var nodes []relayNode
 	basePort := 19101
@@ -191,10 +189,6 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 				prt = v
 			}
 		}
-		isGRPC := false
-		if m := reNet.FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], "grpc") {
-			isGRPC = true
-		}
 
 		lp := basePort
 		basePort++
@@ -204,47 +198,28 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 			port:      prt,
 			realHost:  realHost,
 			bugHost:   bugHost,
-			isGRPC:    isGRPC,
 		})
 
 		var patchedBlock []string
-		if isGRPC {
-			for _, rLine := range b.raw {
-				trim := strings.TrimSpace(rLine)
-				switch {
-				case strings.HasPrefix(trim, "server:"):
-					patchedBlock = append(patchedBlock, "    server: 127.0.0.1")
-				case strings.HasPrefix(trim, "port:"):
-					patchedBlock = append(patchedBlock, fmt.Sprintf("    port: %d", lp))
-				case strings.HasPrefix(trim, "tls:"):
-					patchedBlock = append(patchedBlock, "    tls: false")
-				case strings.HasPrefix(trim, "servername:"), strings.HasPrefix(trim, "skip-cert-verify:"), strings.HasPrefix(trim, "client-fingerprint:"), strings.HasPrefix(trim, "alpn:"):
-					continue
-				default:
-					patchedBlock = append(patchedBlock, rLine)
-				}
-			}
-		} else {
-			hasSkip := false
-			for _, rLine := range b.raw {
-				trim := strings.TrimSpace(rLine)
-				switch {
-				case strings.HasPrefix(trim, "server:"):
-					patchedBlock = append(patchedBlock, "    server: 127.0.0.1")
-				case strings.HasPrefix(trim, "port:"):
-					patchedBlock = append(patchedBlock, fmt.Sprintf("    port: %d", lp))
-				case strings.HasPrefix(trim, "servername:"):
-					patchedBlock = append(patchedBlock, fmt.Sprintf("    servername: \"%s\"", realHost))
-				case strings.HasPrefix(trim, "skip-cert-verify:"):
-					hasSkip = true
-					patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
-				default:
-					patchedBlock = append(patchedBlock, rLine)
-				}
-			}
-			if !hasSkip {
+		hasSkip := false
+		for _, rLine := range b.raw {
+			trim := strings.TrimSpace(rLine)
+			switch {
+			case strings.HasPrefix(trim, "server:"):
+				patchedBlock = append(patchedBlock, "    server: 127.0.0.1")
+			case strings.HasPrefix(trim, "port:"):
+				patchedBlock = append(patchedBlock, fmt.Sprintf("    port: %d", lp))
+			case strings.HasPrefix(trim, "servername:"):
+				patchedBlock = append(patchedBlock, fmt.Sprintf("    servername: \"%s\"", realHost))
+			case strings.HasPrefix(trim, "skip-cert-verify:"):
+				hasSkip = true
 				patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
+			default:
+				patchedBlock = append(patchedBlock, rLine)
 			}
+		}
+		if !hasSkip {
+			patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
 		}
 
 		head := append([]string{}, lines[:b.start]...)
