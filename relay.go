@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/http2/hpack"
 )
 
 func generateLocalCert() (tls.Certificate, error) {
@@ -118,8 +120,7 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 			}
 			defer clientTLS.Close()
 
-			negotiatedProto := clientTLS.ConnectionState().NegotiatedProtocol
-			isH2 := negotiatedProto == "h2"
+			isH2 := clientTLS.ConnectionState().NegotiatedProtocol == "h2"
 			alpn := []string{"http/1.1"}
 			if isH2 {
 				alpn = []string{"h2"}
@@ -147,7 +148,7 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 			defer remoteTLS.Close()
 
 			if isH2 && nd.realHost != "" {
-				proxyH2RewriteAuthority(clientTLS, remoteTLS, fmt.Sprintf("127.0.0.1:%d", nd.localPort), nd.realHost)
+				proxyH2RewriteAuthority(clientTLS, remoteTLS, nd.realHost)
 				return
 			}
 
@@ -159,7 +160,7 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 	}
 }
 
-func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, localAuth, realAuth string) {
+func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, realAuth string) {
 	preface := make([]byte, 24)
 	if _, err := io.ReadFull(localConn, preface); err != nil {
 		return
@@ -175,7 +176,11 @@ func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, 
 	}()
 
 	go func() {
+		dec := hpack.NewDecoder(4096, nil)
+		var encBuf bytes.Buffer
+		enc := hpack.NewEncoder(&encBuf)
 		hdr := make([]byte, 9)
+
 		for {
 			if _, err := io.ReadFull(localConn, hdr); err != nil {
 				errCh <- err
@@ -192,15 +197,40 @@ func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, 
 					return
 				}
 			}
-			if fType == 0x1 { // HEADERS frame: ganti literal HPACK :authority 127.0.0.1:1910x -> realAuth
-				payload = rewriteHpackAuthority(payload, localAuth, realAuth)
-				newLen := len(payload)
-				hdr[0] = byte(newLen >> 16)
-				hdr[1] = byte(newLen >> 8)
-				hdr[2] = byte(newLen)
-				binary.BigEndian.PutUint32(hdr[5:9], streamID)
-				hdr[4] = flags
+
+			if fType == 0x1 { // HEADERS frame
+				frag := payload
+				padLen := 0
+				if flags&0x08 != 0 && len(frag) > 0 { // PADDED
+					padLen = int(frag[0])
+					frag = frag[1:]
+				}
+				if flags&0x20 != 0 && len(frag) >= 5 { // PRIORITY
+					frag = frag[5:]
+				}
+				if padLen > 0 && len(frag) >= padLen {
+					frag = frag[:len(frag)-padLen]
+				}
+
+				if fields, err := dec.DecodeFull(frag); err == nil {
+					encBuf.Reset()
+					for _, hf := range fields {
+						if hf.Name == ":authority" {
+							hf.Value = realAuth
+						}
+						_ = enc.WriteField(hf)
+					}
+					payload = encBuf.Bytes()
+					flags &^= (0x08 | 0x20) // bersihkan flag PADDED & PRIORITY karena fragmen sudah bersih
+					newLen := len(payload)
+					hdr[0] = byte(newLen >> 16)
+					hdr[1] = byte(newLen >> 8)
+					hdr[2] = byte(newLen)
+					hdr[4] = flags
+					binary.BigEndian.PutUint32(hdr[5:9], streamID)
+				}
 			}
+
 			if _, err := remoteConn.Write(hdr); err != nil {
 				errCh <- err
 				return
@@ -215,17 +245,4 @@ func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, 
 	}()
 
 	<-errCh
-}
-
-func rewriteHpackAuthority(block []byte, localAuth, realAuth string) []byte {
-	// Ganti literal string HPACK tanpa Huffman (0x00|len|bytes) maupun dengan mengganti field :authority
-	oldPlain := append([]byte{byte(len(localAuth))}, []byte(localAuth)...)
-	newPlain := append([]byte{byte(len(realAuth))}, []byte(realAuth)...)
-	if bytes.Contains(block, oldPlain) {
-		return bytes.ReplaceAll(block, oldPlain, newPlain)
-	}
-	// Jika di-encode dengan Huffman oleh h2 Rust, sisipkan HPACK literal without indexing untuk :authority (index 1: 0x01) di awal block
-	// Setelah melewati pad/priority prefix jika ada, kita cukup tulis ulang :authority via HPACK static index 1 (0x01) + plain length
-	prefix := append([]byte{0x01, byte(len(realAuth))}, []byte(realAuth)...)
-	return append(block, prefix...)
 }
