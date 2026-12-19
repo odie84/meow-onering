@@ -101,6 +101,7 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 		outbounds = append(outbounds, map[string]interface{}{
 			"tag":            n.tag,
 			"protocol":       n.proto,
+			"domainStrategy": "UseIPv4",
 			"settings":       settings,
 			"streamSettings": stream,
 		})
@@ -112,13 +113,28 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 		})
 	}
 
+	outbounds = append(outbounds, map[string]interface{}{
+		"tag":      "direct-dns",
+		"protocol": "freedom",
+		"streamSettings": map[string]interface{}{
+			"sockopt": map[string]interface{}{"mark": 666},
+		},
+	})
+
 	cfg := map[string]interface{}{
-		"log":       map[string]string{"loglevel": "warning"},
+		"log": map[string]string{"loglevel": "warning"},
+		"dns": map[string]interface{}{
+			"servers": []string{"1.1.1.1", "8.8.8.8"},
+		},
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"routing": map[string]interface{}{
 			"domainStrategy": "AsIs",
-			"rules":          rules,
+			"rules": append([]map[string]interface{}{{
+				"type":        "field",
+				"port":        "53",
+				"outboundTag": "direct-dns",
+			}}, rules...),
 		},
 	}
 
