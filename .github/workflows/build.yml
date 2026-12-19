@@ -40,9 +40,11 @@ jobs:
           ls -lh main.go embed/meow-linux-arm64
       - name: Build single-binary meow-onering (linux/arm64)
         run: |
+          MOD_UTLS="github.com""/refraction-networking/utls"
+          sed -i "s|UTLS_PKG|${MOD_UTLS}|g" relay.go
           rm -f go.mod go.sum
           go mod init meow-onering
-          go get golang.org/x/net@latest https://github.com
+          go get golang.org/x/net@latest "${MOD_UTLS}@latest"
           go mod tidy
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o meow-onering-linux-arm64 .
       - uses: actions/upload-artifact@v4
