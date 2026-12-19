@@ -1,17 +1,47 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"strconv"
 	"syscall"
 	"time"
 )
+
+func generateLocalCert() (tls.Certificate, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	tmpl := x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "meow-onering.local"},
+		NotBefore:    time.Now().Add(-24 * time.Hour),
+		NotAfter:     time.Now().Add(3650 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"*"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+	}, nil
+}
 
 func newDirectDialer() *net.Dialer {
 	return &net.Dialer{
@@ -49,6 +79,12 @@ func resolveDirectIPv4(ctx context.Context, host string) string {
 }
 
 func startTransparentSniRelay(ctx context.Context, nd relayNode) {
+	cert, err := generateLocalCert()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[meow-onering] cert error: %v\n", err)
+		return
+	}
+
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", nd.localPort))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[meow-onering] listen %d error: %v\n", nd.localPort, err)
@@ -59,136 +95,61 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 		_ = ln.Close()
 	}()
 
+	serverTLSConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+
 	dialer := newDirectDialer()
 
 	for {
-		clientConn, err := ln.Accept()
+		rawClient, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go func(c net.Conn) {
-			defer c.Close()
+		go func(rc net.Conn) {
+			defer rc.Close()
 
+			// 1. Terima handshake TLS 1.3 dari meow-core-bin (ALPN h2 untuk gRPC, http/1.1 untuk WS)
+			clientTLS := tls.Server(rc, serverTLSConfig)
+			if err := clientTLS.HandshakeContext(ctx); err != nil {
+				return
+			}
+			defer clientTLS.Close()
+
+			negotiatedProto := clientTLS.ConnectionState().NegotiatedProtocol
+			alpn := []string{"http/1.1"}
+			if negotiatedProto == "h2" {
+				alpn = []string{"h2"}
+			}
+
+			// 2. Buka koneksi TLS 1.3 baru ke server bugHost dengan SNI = bugHost & ALPN yang sama
 			dialHost := resolveDirectIPv4(ctx, nd.server)
 			targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(nd.port))
 
-			remoteConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+			rawRemote, err := dialer.DialContext(ctx, "tcp", targetAddr)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[meow-onering] dial %s (%s) error: %v\n", nd.server, targetAddr, err)
 				return
 			}
-			defer remoteConn.Close()
+			defer rawRemote.Close()
 
-			buf := make([]byte, 16384)
-			n, err := c.Read(buf)
-			if err != nil || n == 0 {
+			remoteTLS := tls.Client(rawRemote, &tls.Config{
+				ServerName:         nd.bugHost,
+				InsecureSkipVerify: true,
+				NextProtos:         alpn,
+			})
+			if err := remoteTLS.HandshakeContext(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "[meow-onering] upstream TLS %s error: %v\n", nd.bugHost, err)
 				return
 			}
-			firstPacket := buf[:n]
-			if firstPacket[0] == 0x16 {
-				if rewritten := rewriteClientHelloSNI(firstPacket, nd.bugHost); rewritten != nil {
-					firstPacket = rewritten
-				}
-			}
-			if _, err := remoteConn.Write(firstPacket); err != nil {
-				return
-			}
+			defer remoteTLS.Close()
 
+			// 3. Teruskan stream HTTP/2 gRPC (:authority: realHost) atau WS (Host: realHost) dua arah
 			errCh := make(chan error, 2)
-			go func() { _, e := io.Copy(remoteConn, c); errCh <- e }()
-			go func() { _, e := io.Copy(c, remoteConn); errCh <- e }()
+			go func() { _, e := io.Copy(remoteTLS, clientTLS); errCh <- e }()
+			go func() { _, e := io.Copy(clientTLS, remoteTLS); errCh <- e }()
 			<-errCh
-		}(clientConn)
+		}(rawClient)
 	}
-}
-
-func rewriteClientHelloSNI(packet []byte, newSNI string) []byte {
-	if len(packet) < 43 || newSNI == "" {
-		return nil
-	}
-	origRecLen := int(binary.BigEndian.Uint16(packet[3:5]))
-	recEnd := 5 + origRecLen
-	if recEnd > len(packet) {
-		return nil
-	}
-	record := packet[:recEnd]
-	trailing := packet[recEnd:]
-
-	pos := 5 + 4 + 2 + 32
-	if pos >= len(record) {
-		return nil
-	}
-	sessLen := int(record[pos])
-	pos += 1 + sessLen
-	if pos+2 > len(record) {
-		return nil
-	}
-	csLen := int(binary.BigEndian.Uint16(record[pos : pos+2]))
-	pos += 2 + csLen
-	if pos+1 > len(record) {
-		return nil
-	}
-	compLen := int(record[pos])
-	pos += 1 + compLen
-	if pos+2 > len(record) {
-		return nil
-	}
-	extStart := pos
-	extTotalLen := int(binary.BigEndian.Uint16(record[pos : pos+2]))
-	pos += 2
-	extEnd := pos + extTotalLen
-	if extEnd > len(record) {
-		return nil
-	}
-
-	var newExts bytes.Buffer
-	found := false
-	for pos+4 <= extEnd {
-		extType := binary.BigEndian.Uint16(record[pos : pos+2])
-		extLen := int(binary.BigEndian.Uint16(record[pos+2 : pos+4]))
-		if pos+4+extLen > extEnd {
-			return nil
-		}
-		if extType == 0x0000 {
-			found = true
-			nameBytes := []byte(newSNI)
-			listLen := 3 + len(nameBytes)
-			sniExtLen := 2 + listLen
-			var b [9]byte
-			binary.BigEndian.PutUint16(b[0:2], 0x0000)
-			binary.BigEndian.PutUint16(b[2:4], uint16(sniExtLen))
-			binary.BigEndian.PutUint16(b[4:6], uint16(listLen))
-			b[6] = 0x00
-			binary.BigEndian.PutUint16(b[7:9], uint16(len(nameBytes)))
-			newExts.Write(b[:])
-			newExts.Write(nameBytes)
-		} else {
-			newExts.Write(record[pos : pos+4+extLen])
-		}
-		pos += 4 + extLen
-	}
-	if !found {
-		return nil
-	}
-
-	var out bytes.Buffer
-	out.Write(record[:extStart])
-	var lenBuf [2]byte
-	binary.BigEndian.PutUint16(lenBuf[:], uint16(newExts.Len()))
-	out.Write(lenBuf[:])
-	out.Write(newExts.Bytes())
-	out.Write(record[extEnd:])
-
-	res := out.Bytes()
-	newRecLen := len(res) - 5
-	newHsLen := len(res) - 9
-	binary.BigEndian.PutUint16(res[3:5], uint16(newRecLen))
-	res[6] = byte(newHsLen >> 16)
-	res[7] = byte(newHsLen >> 8)
-	res[8] = byte(newHsLen)
-
-	if len(trailing) > 0 {
-		res = append(res, trailing...)
-	}
-	return res
 }
