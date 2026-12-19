@@ -1,13 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
-	"encoding/binary"
 	"fmt"
-	"io"
-	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -28,6 +24,7 @@ type relayNode struct {
 	port      int
 	realHost  string
 	bugHost   string
+	isGRPC    bool
 }
 
 func main() {
@@ -81,7 +78,7 @@ func main() {
 					args[cfgIdx] = patchedCfgPath
 					if !isTest {
 						for _, nd := range nodes {
-							go startTransparentSniRelay(ctx, nd)
+							go startOneringRelay(ctx, nd)
 						}
 						time.Sleep(150 * time.Millisecond)
 					}
@@ -164,6 +161,7 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 	reSNI := regexp.MustCompile(`(?i)servername:\s*["']?(onering:[^"'\s\r\n]+)["']?`)
 	reSrv := regexp.MustCompile(`server:\s*["']?([^"'\s\r\n]+)["']?`)
 	rePort := regexp.MustCompile(`port:\s*(\d+)`)
+	reNet := regexp.MustCompile(`network:\s*["']?([^"'\s\r\n]+)["']?`)
 
 	var nodes []relayNode
 	basePort := 19101
@@ -193,6 +191,10 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 				prt = v
 			}
 		}
+		isGRPC := false
+		if m := reNet.FindStringSubmatch(body); m != nil && strings.EqualFold(m[1], "grpc") {
+			isGRPC = true
+		}
 
 		lp := basePort
 		basePort++
@@ -202,28 +204,47 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 			port:      prt,
 			realHost:  realHost,
 			bugHost:   bugHost,
+			isGRPC:    isGRPC,
 		})
 
 		var patchedBlock []string
-		hasSkip := false
-		for _, rLine := range b.raw {
-			trim := strings.TrimSpace(rLine)
-			switch {
-			case strings.HasPrefix(trim, "server:"):
-				patchedBlock = append(patchedBlock, "    server: 127.0.0.1")
-			case strings.HasPrefix(trim, "port:"):
-				patchedBlock = append(patchedBlock, fmt.Sprintf("    port: %d", lp))
-			case strings.HasPrefix(trim, "servername:"):
-				patchedBlock = append(patchedBlock, fmt.Sprintf("    servername: \"%s\"", realHost))
-			case strings.HasPrefix(trim, "skip-cert-verify:"):
-				hasSkip = true
-				patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
-			default:
-				patchedBlock = append(patchedBlock, rLine)
+		if isGRPC {
+			for _, rLine := range b.raw {
+				trim := strings.TrimSpace(rLine)
+				switch {
+				case strings.HasPrefix(trim, "server:"):
+					patchedBlock = append(patchedBlock, "    server: 127.0.0.1")
+				case strings.HasPrefix(trim, "port:"):
+					patchedBlock = append(patchedBlock, fmt.Sprintf("    port: %d", lp))
+				case strings.HasPrefix(trim, "tls:"):
+					patchedBlock = append(patchedBlock, "    tls: false")
+				case strings.HasPrefix(trim, "servername:"), strings.HasPrefix(trim, "skip-cert-verify:"), strings.HasPrefix(trim, "client-fingerprint:"), strings.HasPrefix(trim, "alpn:"):
+					continue
+				default:
+					patchedBlock = append(patchedBlock, rLine)
+				}
 			}
-		}
-		if !hasSkip {
-			patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
+		} else {
+			hasSkip := false
+			for _, rLine := range b.raw {
+				trim := strings.TrimSpace(rLine)
+				switch {
+				case strings.HasPrefix(trim, "server:"):
+					patchedBlock = append(patchedBlock, "    server: 127.0.0.1")
+				case strings.HasPrefix(trim, "port:"):
+					patchedBlock = append(patchedBlock, fmt.Sprintf("    port: %d", lp))
+				case strings.HasPrefix(trim, "servername:"):
+					patchedBlock = append(patchedBlock, fmt.Sprintf("    servername: \"%s\"", realHost))
+				case strings.HasPrefix(trim, "skip-cert-verify:"):
+					hasSkip = true
+					patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
+				default:
+					patchedBlock = append(patchedBlock, rLine)
+				}
+			}
+			if !hasSkip {
+				patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
+			}
 		}
 
 		head := append([]string{}, lines[:b.start]...)
@@ -232,147 +253,4 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 	}
 
 	return strings.Join(lines, "\n"), nodes
-}
-
-func startTransparentSniRelay(ctx context.Context, nd relayNode) {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", nd.localPort))
-	if err != nil {
-		return
-	}
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, 666)
-			})
-		},
-	}
-
-	for {
-		clientConn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		go func(c net.Conn) {
-			defer c.Close()
-
-			ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", nd.server)
-			dialHost := nd.server
-			if err == nil && len(ips) > 0 {
-				dialHost = ips[0].String()
-			}
-			targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(nd.port))
-
-			remoteConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
-			if err != nil {
-				return
-			}
-			defer remoteConn.Close()
-
-			buf := make([]byte, 8192)
-			n, err := c.Read(buf)
-			if err != nil || n == 0 {
-				return
-			}
-			firstPacket := buf[:n]
-			if firstPacket[0] == 0x16 {
-				if rewritten := rewriteClientHelloSNI(firstPacket, nd.bugHost); rewritten != nil {
-					firstPacket = rewritten
-				}
-			}
-			if _, err := remoteConn.Write(firstPacket); err != nil {
-				return
-			}
-
-			errCh := make(chan error, 2)
-			go func() { _, e := io.Copy(remoteConn, c); errCh <- e }()
-			go func() { _, e := io.Copy(c, remoteConn); errCh <- e }()
-			<-errCh
-		}(clientConn)
-	}
-}
-
-func rewriteClientHelloSNI(record []byte, newSNI string) []byte {
-	if len(record) < 43 || newSNI == "" {
-		return nil
-	}
-	pos := 5 + 4 + 2 + 32
-	if pos >= len(record) {
-		return nil
-	}
-	sessLen := int(record[pos])
-	pos += 1 + sessLen
-	if pos+2 > len(record) {
-		return nil
-	}
-	csLen := int(binary.BigEndian.Uint16(record[pos : pos+2]))
-	pos += 2 + csLen
-	if pos+1 > len(record) {
-		return nil
-	}
-	compLen := int(record[pos])
-	pos += 1 + compLen
-	if pos+2 > len(record) {
-		return nil
-	}
-	extStart := pos
-	extTotalLen := int(binary.BigEndian.Uint16(record[pos : pos+2]))
-	pos += 2
-	extEnd := pos + extTotalLen
-	if extEnd > len(record) {
-		return nil
-	}
-
-	var newExts bytes.Buffer
-	found := false
-	for pos+4 <= extEnd {
-		extType := binary.BigEndian.Uint16(record[pos : pos+2])
-		extLen := int(binary.BigEndian.Uint16(record[pos+2 : pos+4]))
-		if pos+4+extLen > extEnd {
-			return nil
-		}
-		if extType == 0x0000 {
-			found = true
-			nameBytes := []byte(newSNI)
-			listLen := 3 + len(nameBytes)
-			sniExtLen := 2 + listLen
-			var b [9]byte
-			binary.BigEndian.PutUint16(b[0:2], 0x0000)
-			binary.BigEndian.PutUint16(b[2:4], uint16(sniExtLen))
-			binary.BigEndian.PutUint16(b[4:6], uint16(listLen))
-			b[6] = 0x00
-			binary.BigEndian.PutUint16(b[7:9], uint16(len(nameBytes)))
-			newExts.Write(b[:])
-			newExts.Write(nameBytes)
-		} else {
-			newExts.Write(record[pos : pos+4+extLen])
-		}
-		pos += 4 + extLen
-	}
-	if !found {
-		return nil
-	}
-
-	var out bytes.Buffer
-	out.Write(record[:extStart])
-	var lenBuf [2]byte
-	binary.BigEndian.PutUint16(lenBuf[:], uint16(newExts.Len()))
-	out.Write(lenBuf[:])
-	out.Write(newExts.Bytes())
-	out.Write(record[extEnd:])
-
-	res := out.Bytes()
-	recLen := len(res) - 5
-	hsLen := len(res) - 9
-	binary.BigEndian.PutUint16(res[3:5], uint16(recLen))
-	res[6] = byte(hsLen >> 16)
-	res[7] = byte(hsLen >> 8)
-	res[8] = byte(hsLen)
-	return res
 }
