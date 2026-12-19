@@ -200,6 +200,7 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 			bugHost:   bugHost,
 		})
 
+		hasAuthority := strings.Contains(body, "authority:")
 		var patchedBlock []string
 		hasSkip := false
 		for _, rLine := range b.raw {
@@ -214,6 +215,9 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 			case strings.HasPrefix(trim, "skip-cert-verify:"):
 				hasSkip = true
 				patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
+			case strings.HasPrefix(trim, "grpc-opts:") && !hasAuthority && realHost != "":
+				patchedBlock = append(patchedBlock, rLine)
+				patchedBlock = append(patchedBlock, fmt.Sprintf("      authority: \"%s\"", realHost))
 			default:
 				patchedBlock = append(patchedBlock, rLine)
 			}
