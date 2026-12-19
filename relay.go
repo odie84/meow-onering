@@ -21,7 +21,7 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 		})
 
 		alpn := []string{"http/1.1"}
-		if n.network == "grpc" {
+		if n.network == "grpc" || n.network == "xhttp" || n.network == "splithttp" {
 			alpn = []string{"h2"}
 		}
 
@@ -42,8 +42,8 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 		switch n.network {
 		case "ws":
 			stream["wsSettings"] = map[string]interface{}{
-				"path":    n.path,
-				"headers": map[string]string{"Host": n.hostHdr},
+				"path": n.path,
+				"host": n.hostHdr,
 			}
 		case "httpupgrade":
 			stream["httpupgradeSettings"] = map[string]interface{}{
@@ -59,9 +59,7 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 			}
 		case "grpc":
 			stream["grpcSettings"] = map[string]interface{}{
-				"authority":   n.realHost,
 				"serviceName": n.service,
-				"multiMode":   false,
 			}
 		}
 
