@@ -13,6 +13,41 @@ import (
 	"time"
 )
 
+func newDirectDialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			return c.Control(func(fd uintptr) {
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, 666)
+			})
+		},
+	}
+}
+
+func resolveDirectIPv4(ctx context.Context, host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return host
+	}
+	d := newDirectDialer()
+	resolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := d.DialContext(ctx, "udp", "1.1.1.1:53")
+			if err != nil {
+				return d.DialContext(ctx, "udp", "8.8.8.8:53")
+			}
+			return conn, nil
+		},
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if ips, err := resolver.LookupIP(qCtx, "ip4", host); err == nil && len(ips) > 0 {
+		return ips[0].String()
+	}
+	return host
+}
+
 func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", nd.localPort))
 	if err != nil {
@@ -24,15 +59,7 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 		_ = ln.Close()
 	}()
 
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, 666)
-			})
-		},
-	}
+	dialer := newDirectDialer()
 
 	for {
 		clientConn, err := ln.Accept()
@@ -42,16 +69,12 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 		go func(c net.Conn) {
 			defer c.Close()
 
-			ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", nd.server)
-			dialHost := nd.server
-			if err == nil && len(ips) > 0 {
-				dialHost = ips[0].String()
-			}
+			dialHost := resolveDirectIPv4(ctx, nd.server)
 			targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(nd.port))
 
 			remoteConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "[meow-onering] dial %s error: %v\n", targetAddr, err)
+				fmt.Fprintf(os.Stderr, "[meow-onering] dial %s (%s) error: %v\n", nd.server, targetAddr, err)
 				return
 			}
 			defer remoteConn.Close()
