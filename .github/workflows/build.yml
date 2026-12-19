@@ -41,6 +41,8 @@ jobs:
       - name: Build single-binary meow-onering (linux/arm64)
         run: |
           [ -f go.mod ] || go mod init meow-onering
+          go get golang.org/x/net@latest
+          go mod tidy
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o meow-onering-linux-arm64 .
       - uses: actions/upload-artifact@v4
         with:
