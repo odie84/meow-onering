@@ -30,7 +30,6 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 			"security": "tls",
 			"tlsSettings": map[string]interface{}{
 				"serverName":    fmt.Sprintf("onering:%s:%s", n.realHost, n.bugHost),
-				"allowInsecure": true,
 				"fingerprint":   "chrome",
 				"alpn":          alpn,
 			},
