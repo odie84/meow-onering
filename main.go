@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,12 +19,26 @@ import (
 //go:embed embed/meow-linux-arm64
 var embeddedMeow []byte
 
-type relayNode struct {
+//go:embed embed/onering-engine-arm64
+var embeddedEngine []byte
+
+type oneringOutbound struct {
+	tag       string
 	localPort int
+	proto     string
 	server    string
 	port      int
+	uuid      string
+	password  string
+	alterId   int
+	security  string
 	realHost  string
 	bugHost   string
+	network   string
+	path      string
+	hostHdr   string
+	service   string
+	mode      string
 }
 
 func main() {
@@ -41,17 +56,13 @@ func main() {
 	}
 
 	meowBin := filepath.Join(runDir, "meow-core-bin")
+	engBin := filepath.Join(runDir, "meow-onering-eng")
 	if !isTest {
-		if err := os.WriteFile(meowBin, embeddedMeow, 0755); err != nil {
-			fmt.Fprintf(os.Stderr, "extract error: %v\n", err)
-			os.Exit(1)
-		}
+		_ = os.WriteFile(meowBin, embeddedMeow, 0755)
+		_ = os.WriteFile(engBin, embeddedEngine, 0755)
 	} else {
 		if _, err := os.Stat(meowBin); err != nil {
-			if err := os.WriteFile(meowBin, embeddedMeow, 0755); err != nil {
-				fmt.Fprintf(os.Stderr, "extract error: %v\n", err)
-				os.Exit(1)
-			}
+			_ = os.WriteFile(meowBin, embeddedMeow, 0755)
 		}
 	}
 
@@ -67,20 +78,25 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	var engCmd *exec.Cmd
+
 	if cfgIdx != -1 {
 		origCfgPath := args[cfgIdx]
 		if rawYaml, err := os.ReadFile(origCfgPath); err == nil {
-			patchedYaml, nodes := rewriteOneringNodes(string(rawYaml))
+			patchedYaml, nodes := buildStandaloneConfig(string(rawYaml))
 			if len(nodes) > 0 {
 				patchedCfgPath := filepath.Join(runDir, "meow-patched.yaml")
-				if err := os.WriteFile(patchedCfgPath, []byte(patchedYaml), 0600); err == nil {
-					args[cfgIdx] = patchedCfgPath
-					if !isTest {
-						for _, nd := range nodes {
-							go startTransparentSniRelay(ctx, nd)
-						}
-						time.Sleep(150 * time.Millisecond)
-					}
+				engCfgPath := filepath.Join(runDir, "meow-onering-eng.json")
+				_ = os.WriteFile(patchedCfgPath, []byte(patchedYaml), 0600)
+				_ = os.WriteFile(engCfgPath, buildEngineJSON(nodes), 0600)
+				args[cfgIdx] = patchedCfgPath
+
+				if !isTest {
+					engCmd = exec.CommandContext(ctx, engBin, "run", "-c", engCfgPath)
+					engCmd.Stdout = os.Stdout
+					engCmd.Stderr = os.Stderr
+					_ = engCmd.Start()
+					time.Sleep(250 * time.Millisecond)
 				}
 			}
 		}
@@ -97,12 +113,19 @@ func main() {
 	go func() {
 		sig := <-sigCh
 		cancel()
+		if engCmd != nil && engCmd.Process != nil {
+			_ = engCmd.Process.Signal(sig)
+		}
 		if cmd.Process != nil {
 			_ = cmd.Process.Signal(sig)
 		}
 	}()
 
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if engCmd != nil && engCmd.Process != nil {
+		_ = engCmd.Process.Kill()
+	}
+	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			os.Exit(exitErr.ExitCode())
 		}
@@ -110,13 +133,22 @@ func main() {
 	}
 }
 
-func rewriteOneringNodes(yamlText string) (string, []relayNode) {
+func extractField(body, key string) string {
+	re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(key) + `:\s*["']?([^"'\r\n]+)["']?`)
+	if m := re.FindStringSubmatch(body); m != nil {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+func buildStandaloneConfig(yamlText string) (string, []oneringOutbound) {
 	if !strings.Contains(yamlText, "onering:") {
 		return yamlText, nil
 	}
 	lines := strings.Split(yamlText, "\n")
 	inProxies := false
 	type block struct {
+		name  string
 		start int
 		end   int
 		raw   []string
@@ -147,7 +179,7 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 			if cur != nil {
 				blocks = append(blocks, *cur)
 			}
-			cur = &block{start: i, end: i, raw: []string{line}}
+			cur = &block{name: strings.TrimSpace(m[1]), start: i, end: i, raw: []string{line}}
 		} else if cur != nil {
 			cur.end = i
 			cur.raw = append(cur.raw, line)
@@ -157,75 +189,89 @@ func rewriteOneringNodes(yamlText string) (string, []relayNode) {
 		blocks = append(blocks, *cur)
 	}
 
-	reSNI := regexp.MustCompile(`(?i)servername:\s*["']?(onering:[^"'\s\r\n]+)["']?`)
-	reSrv := regexp.MustCompile(`server:\s*["']?([^"'\s\r\n]+)["']?`)
-	rePort := regexp.MustCompile(`port:\s*(\d+)`)
-
-	var nodes []relayNode
+	var nodes []oneringOutbound
 	basePort := 19101
 
 	for i := len(blocks) - 1; i >= 0; i-- {
 		b := blocks[i]
 		body := strings.Join(b.raw, "\n")
-		sm := reSNI.FindStringSubmatch(body)
-		if sm == nil {
+		sni := extractField(body, "servername")
+		if sni == "" {
+			sni = extractField(body, "sni")
+		}
+		if !strings.HasPrefix(strings.ToLower(sni), "onering:") {
 			continue
 		}
-		cleanSNI := regexp.MustCompile(`(?i):desync$`).ReplaceAllString(sm[1], "")
-		sniParts := strings.Split(cleanSNI, ":")
-		realHost := ""
-		bugHost := ""
-		if len(sniParts) >= 3 {
-			realHost = sniParts[1]
-			bugHost = sniParts[2]
+		cleanSNI := regexp.MustCompile(`(?i):desync$`).ReplaceAllString(sni, "")
+		parts := strings.Split(cleanSNI, ":")
+		realHost, bugHost := "", ""
+		if len(parts) >= 3 {
+			realHost = parts[1]
+			bugHost = parts[2]
 		}
-		srv := bugHost
-		if m := reSrv.FindStringSubmatch(body); m != nil {
-			srv = m[1]
+		srv := extractField(body, "server")
+		if srv == "" {
+			srv = bugHost
 		}
 		prt := 443
-		if m := rePort.FindStringSubmatch(body); m != nil {
-			if v, err := strconv.Atoi(m[1]); err == nil {
-				prt = v
-			}
+		if p, err := strconv.Atoi(extractField(body, "port")); err == nil && p > 0 {
+			prt = p
+		}
+		proto := strings.ToLower(extractField(body, "type"))
+		if proto == "" {
+			proto = "vless"
+		}
+		netw := strings.ToLower(extractField(body, "network"))
+		if netw == "" {
+			netw = "ws"
+		}
+		path := extractField(body, "path")
+		if path == "" {
+			path = "/"
+		}
+		hostHdr := extractField(body, "Host")
+		if hostHdr == "" {
+			hostHdr = realHost
+		}
+		svc := extractField(body, "grpc-service-name")
+		mode := extractField(body, "mode")
+		if mode == "" {
+			mode = "auto"
+		}
+		aid, _ := strconv.Atoi(extractField(body, "alterId"))
+		sec := extractField(body, "cipher")
+		if sec == "" {
+			sec = "auto"
 		}
 
 		lp := basePort
 		basePort++
-		nodes = append(nodes, relayNode{
+		nodes = append(nodes, oneringOutbound{
+			tag:       fmt.Sprintf("out-%d", lp),
 			localPort: lp,
+			proto:     proto,
 			server:    srv,
 			port:      prt,
+			uuid:      extractField(body, "uuid"),
+			password:  extractField(body, "password"),
+			alterId:   aid,
+			security:  sec,
 			realHost:  realHost,
 			bugHost:   bugHost,
+			network:   netw,
+			path:      path,
+			hostHdr:   hostHdr,
+			service:   svc,
+			mode:      mode,
 		})
 
-		hasAuthority := strings.Contains(body, "authority:")
-		var patchedBlock []string
-		hasSkip := false
-		for _, rLine := range b.raw {
-			trim := strings.TrimSpace(rLine)
-			switch {
-			case strings.HasPrefix(trim, "server:"):
-				patchedBlock = append(patchedBlock, "    server: 127.0.0.1")
-			case strings.HasPrefix(trim, "port:"):
-				patchedBlock = append(patchedBlock, fmt.Sprintf("    port: %d", lp))
-			case strings.HasPrefix(trim, "servername:"):
-				patchedBlock = append(patchedBlock, fmt.Sprintf("    servername: \"%s\"", realHost))
-			case strings.HasPrefix(trim, "skip-cert-verify:"):
-				hasSkip = true
-				patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
-			case strings.HasPrefix(trim, "grpc-opts:") && !hasAuthority && realHost != "":
-				patchedBlock = append(patchedBlock, rLine)
-				patchedBlock = append(patchedBlock, fmt.Sprintf("      authority: \"%s\"", realHost))
-			default:
-				patchedBlock = append(patchedBlock, rLine)
-			}
+		patchedBlock := []string{
+			fmt.Sprintf("  - name: \"%s\"", b.name),
+			"    type: socks5",
+			"    server: 127.0.0.1",
+			fmt.Sprintf("    port: %d", lp),
+			"    udp: true",
 		}
-		if !hasSkip {
-			patchedBlock = append(patchedBlock, "    skip-cert-verify: true")
-		}
-
 		head := append([]string{}, lines[:b.start]...)
 		tail := append([]string{}, lines[b.end+1:]...)
 		lines = append(append(head, patchedBlock...), tail...)
