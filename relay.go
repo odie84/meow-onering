@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	utls "https://github.com"
 	"golang.org/x/net/http2/hpack"
 )
 
@@ -136,25 +137,26 @@ func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 			}
 			defer rawRemote.Close()
 
-			remoteTLS := tls.Client(rawRemote, &tls.Config{
+			// Gunakan uTLS Chrome fingerprint agar lolos Cloudflare WAF (mencegah 403 Forbidden)
+			uConn := utls.UClient(rawRemote, &utls.Config{
 				ServerName:         nd.bugHost,
 				InsecureSkipVerify: true,
 				NextProtos:         alpn,
-			})
-			if err := remoteTLS.HandshakeContext(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "[meow-onering] upstream TLS %s error: %v\n", nd.bugHost, err)
+			}, utls.HelloChrome_Auto)
+			if err := uConn.HandshakeContext(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "[meow-onering] uTLS %s error: %v\n", nd.bugHost, err)
 				return
 			}
-			defer remoteTLS.Close()
+			defer uConn.Close()
 
 			if isH2 && nd.realHost != "" {
-				proxyH2RewriteAuthority(clientTLS, remoteTLS, nd.realHost)
+				proxyH2RewriteAuthority(clientTLS, uConn, nd.realHost)
 				return
 			}
 
 			errCh := make(chan error, 2)
-			go func() { _, e := io.Copy(remoteTLS, clientTLS); errCh <- e }()
-			go func() { _, e := io.Copy(clientTLS, remoteTLS); errCh <- e }()
+			go func() { _, e := io.Copy(uConn, clientTLS); errCh <- e }()
+			go func() { _, e := io.Copy(clientTLS, uConn); errCh <- e }()
 			<-errCh
 		}(rawClient)
 	}
@@ -198,14 +200,14 @@ func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, 
 				}
 			}
 
-			if fType == 0x1 { // HEADERS frame
+			if fType == 0x1 {
 				frag := payload
 				padLen := 0
-				if flags&0x08 != 0 && len(frag) > 0 { // PADDED
+				if flags&0x08 != 0 && len(frag) > 0 {
 					padLen = int(frag[0])
 					frag = frag[1:]
 				}
-				if flags&0x20 != 0 && len(frag) >= 5 { // PRIORITY
+				if flags&0x20 != 0 && len(frag) >= 5 {
 					frag = frag[5:]
 				}
 				if padLen > 0 && len(frag) >= padLen {
@@ -221,7 +223,7 @@ func proxyH2RewriteAuthority(localConn io.ReadWriter, remoteConn io.ReadWriter, 
 						_ = enc.WriteField(hf)
 					}
 					payload = encBuf.Bytes()
-					flags &^= (0x08 | 0x20) // bersihkan flag PADDED & PRIORITY karena fragmen sudah bersih
+					flags &^= (0x08 | 0x20)
 					newLen := len(payload)
 					hdr[0] = byte(newLen >> 16)
 					hdr[1] = byte(newLen >> 8)
