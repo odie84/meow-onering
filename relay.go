@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	utls "https://github.com"
+	utls "UTLS_PKG"
 	"golang.org/x/net/http2/hpack"
 )
 
