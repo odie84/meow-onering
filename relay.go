@@ -3,22 +3,20 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"syscall"
 	"time"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/hpack"
 )
 
-func startOneringRelay(ctx context.Context, nd relayNode) {
+func startTransparentSniRelay(ctx context.Context, nd relayNode) {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", nd.localPort))
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "[meow-onering] listen %d error: %v\n", nd.localPort, err)
 		return
 	}
 	go func() {
@@ -51,27 +49,14 @@ func startOneringRelay(ctx context.Context, nd relayNode) {
 			}
 			targetAddr := net.JoinHostPort(dialHost, strconv.Itoa(nd.port))
 
-			rawConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+			remoteConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
 			if err != nil {
+				fmt.Fprintf(os.Stderr, "[meow-onering] dial %s error: %v\n", targetAddr, err)
 				return
 			}
-			defer rawConn.Close()
+			defer remoteConn.Close()
 
-			if nd.isGRPC {
-				tlsConn := tls.Client(rawConn, &tls.Config{
-					ServerName:         nd.bugHost,
-					InsecureSkipVerify: true,
-					NextProtos:         []string{"h2"},
-				})
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
-					return
-				}
-				defer tlsConn.Close()
-				proxyH2WithAuthority(c, tlsConn, nd.realHost)
-				return
-			}
-
-			buf := make([]byte, 8192)
+			buf := make([]byte, 16384)
 			n, err := c.Read(buf)
 			if err != nil || n == 0 {
 				return
@@ -82,110 +67,30 @@ func startOneringRelay(ctx context.Context, nd relayNode) {
 					firstPacket = rewritten
 				}
 			}
-			if _, err := rawConn.Write(firstPacket); err != nil {
+			if _, err := remoteConn.Write(firstPacket); err != nil {
 				return
 			}
 
 			errCh := make(chan error, 2)
-			go func() { _, e := io.Copy(rawConn, c); errCh <- e }()
-			go func() { _, e := io.Copy(c, rawConn); errCh <- e }()
+			go func() { _, e := io.Copy(remoteConn, c); errCh <- e }()
+			go func() { _, e := io.Copy(c, remoteConn); errCh <- e }()
 			<-errCh
 		}(clientConn)
 	}
 }
 
-func proxyH2WithAuthority(localConn net.Conn, remoteConn net.Conn, realAuthority string) {
-	preface := make([]byte, len(http2.ClientPreface))
-	if _, err := io.ReadFull(localConn, preface); err != nil {
-		return
-	}
-	if _, err := remoteConn.Write(preface); err != nil {
-		return
-	}
-
-	errCh := make(chan error, 2)
-	go func() {
-		_, e := io.Copy(localConn, remoteConn)
-		errCh <- e
-	}()
-
-	go func() {
-		framer := http2.NewFramer(nil, localConn)
-		var outBuf bytes.Buffer
-		outFramer := http2.NewFramer(&outBuf, nil)
-		dec := hpack.NewDecoder(4096, nil)
-		var encBuf bytes.Buffer
-		enc := hpack.NewEncoder(&encBuf)
-
-		for {
-			f, err := framer.ReadFrame()
-			if err != nil {
-				errCh <- err
-				return
-			}
-			outBuf.Reset()
-			switch fr := f.(type) {
-			case *http2.HeadersFrame:
-				fields, err := dec.DecodeFull(fr.HeaderBlockFragment())
-				if err != nil {
-					errCh <- err
-					return
-				}
-				encBuf.Reset()
-				for _, hf := range fields {
-					if hf.Name == ":authority" && realAuthority != "" {
-						hf.Value = realAuthority
-					}
-					_ = enc.WriteField(hf)
-				}
-				_ = outFramer.WriteHeaders(http2.HeadersFrameParam{
-					StreamID:      fr.StreamID,
-					BlockFragment: encBuf.Bytes(),
-					EndStream:     fr.StreamEnded(),
-					EndHeaders:    true,
-					PadLength:     0,
-				})
-			case *http2.SettingsFrame:
-				if fr.IsAck() {
-					_ = outFramer.WriteSettingsAck()
-				} else {
-					var settings []http2.Setting
-					_ = fr.ForeachSetting(func(s http2.Setting) error {
-						settings = append(settings, s)
-						return nil
-					})
-					_ = outFramer.WriteSettings(settings...)
-				}
-			case *http2.WindowUpdateFrame:
-				_ = outFramer.WriteWindowUpdate(fr.StreamID, fr.Increment)
-			case *http2.DataFrame:
-				_ = outFramer.WriteData(fr.StreamID, fr.StreamEnded(), fr.Data())
-			case *http2.PingFrame:
-				_ = outFramer.WritePing(fr.IsAck(), fr.Data)
-			case *http2.RSTStreamFrame:
-				_ = outFramer.WriteRSTStream(fr.StreamID, fr.ErrCode)
-			case *http2.GoAwayFrame:
-				_ = outFramer.WriteGoAway(fr.LastStreamID, fr.ErrCode, fr.DebugData())
-			default:
-				hdr := fr.Header()
-				_ = outFramer.WriteRawFrame(hdr.Type, hdr.Flags, hdr.StreamID, nil)
-			}
-			if outBuf.Len() > 0 {
-				if _, err := remoteConn.Write(outBuf.Bytes()); err != nil {
-					errCh <- err
-					return
-				}
-			}
-		}
-	}()
-
-	<-errCh
-}
-
-func rewriteClientHelloSNI(record []byte, newSNI string) []byte {
-	if len(record) < 43 || newSNI == "" {
+func rewriteClientHelloSNI(packet []byte, newSNI string) []byte {
+	if len(packet) < 43 || newSNI == "" {
 		return nil
 	}
+	origRecLen := int(binary.BigEndian.Uint16(packet[3:5]))
+	recEnd := 5 + origRecLen
+	if recEnd > len(packet) {
+		return nil
+	}
+	record := packet[:recEnd]
+	trailing := packet[recEnd:]
+
 	pos := 5 + 4 + 2 + 32
 	if pos >= len(record) {
 		return nil
@@ -252,11 +157,15 @@ func rewriteClientHelloSNI(record []byte, newSNI string) []byte {
 	out.Write(record[extEnd:])
 
 	res := out.Bytes()
-	recLen := len(res) - 5
-	hsLen := len(res) - 9
-	binary.BigEndian.PutUint16(res[3:5], uint16(recLen))
-	res[6] = byte(hsLen >> 16)
-	res[7] = byte(hsLen >> 8)
-	res[8] = byte(hsLen)
+	newRecLen := len(res) - 5
+	newHsLen := len(res) - 9
+	binary.BigEndian.PutUint16(res[3:5], uint16(newRecLen))
+	res[6] = byte(newHsLen >> 16)
+	res[7] = byte(newHsLen >> 8)
+	res[8] = byte(newHsLen)
+
+	if len(trailing) > 0 {
+		res = append(res, trailing...)
+	}
 	return res
 }
