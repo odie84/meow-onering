@@ -1,0 +1,22 @@
+name: Build meow-onering (arm64)
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: Build single-binary meow-onering (linux/arm64)
+        run: |
+          go mod init meow-onering
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o meow-onering-linux-arm64 .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meow-onering-linux-arm64
+          path: meow-onering-linux-arm64
