@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"fmt"
@@ -8,12 +9,12 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 //go:embed embed/meow-linux-arm64
@@ -41,6 +42,23 @@ type oneringOutbound struct {
 	mode      string
 }
 
+func createMemFD(name string, data []byte) (*os.File, string, error) {
+	namePtr, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return nil, "", err
+	}
+	fd, _, errno := syscall.Syscall(279, uintptr(unsafe.Pointer(namePtr)), 0, 0)
+	if errno != 0 {
+		return nil, "", errno
+	}
+	f := os.NewFile(fd, name)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return nil, "", err
+	}
+	return f, fmt.Sprintf("/proc/self/fd/%d", fd), nil
+}
+
 func main() {
 	_ = os.Setenv("GOMEMLIMIT", "24MiB")
 	_ = os.Setenv("GOGC", "30")
@@ -53,20 +71,9 @@ func main() {
 		}
 	}
 
-	runDir := "/etc/xbox/run"
-	if _, err := os.Stat(runDir); err != nil {
-		runDir = os.TempDir()
-	}
-
-	meowBin := filepath.Join(runDir, "meow-core-bin")
-	engBin := filepath.Join(runDir, "meow-onering-eng")
-	if !isTest {
-		_ = os.WriteFile(meowBin, embeddedMeow, 0755)
-		_ = os.WriteFile(engBin, embeddedEngine, 0755)
-	} else {
-		if _, err := os.Stat(meowBin); err != nil {
-			_ = os.WriteFile(meowBin, embeddedMeow, 0755)
-		}
+	meowFile, meowExecPath, err := createMemFD("meow-core", embeddedMeow)
+	if err != nil {
+		os.Exit(1)
 	}
 
 	args := append([]string{}, os.Args[1:]...)
@@ -82,31 +89,42 @@ func main() {
 	defer cancel()
 
 	var engCmd *exec.Cmd
+	var engFile *os.File
 
 	if cfgIdx != -1 {
 		origCfgPath := args[cfgIdx]
 		if rawYaml, err := os.ReadFile(origCfgPath); err == nil {
 			patchedYaml, nodes := buildStandaloneConfig(string(rawYaml))
 			if len(nodes) > 0 {
-				patchedCfgPath := filepath.Join(runDir, "meow-patched.yaml")
-				engCfgPath := filepath.Join(runDir, "meow-onering-eng.json")
+				patchedCfgPath := fmt.Sprintf("/tmp/.meow-cfg-%d.yaml", os.Getpid())
 				_ = os.WriteFile(patchedCfgPath, []byte(patchedYaml), 0600)
-				_ = os.WriteFile(engCfgPath, buildEngineJSON(nodes), 0600)
+				defer os.Remove(patchedCfgPath)
 				args[cfgIdx] = patchedCfgPath
 
 				if !isTest {
-					engCmd = exec.CommandContext(ctx, engBin, "run", "-c", engCfgPath)
-					engCmd.Env = append(os.Environ(), "GOMEMLIMIT=32MiB", "GOGC=30")
-					engCmd.Stdout = os.Stdout
-					engCmd.Stderr = os.Stderr
-					_ = engCmd.Start()
-					time.Sleep(250 * time.Millisecond)
+					var engExecPath string
+					engFile, engExecPath, err = createMemFD("onering-eng", embeddedEngine)
+					if err == nil {
+						engCmd = exec.CommandContext(ctx, engExecPath, "run", "-c", "stdin")
+						engCmd.Stdin = bytes.NewReader(buildEngineJSON(nodes))
+						engCmd.Env = append(os.Environ(), "GOMEMLIMIT=32MiB", "GOGC=30")
+						engCmd.Stdout = os.Stdout
+						engCmd.Stderr = os.Stderr
+						_ = engCmd.Start()
+						_ = engFile.Close()
+						time.Sleep(250 * time.Millisecond)
+					}
 				}
+
+				go func(p string) {
+					time.Sleep(3 * time.Second)
+					_ = os.Remove(p)
+				}(patchedCfgPath)
 			}
 		}
 	}
 
-	cmd := exec.Command(meowBin, args...)
+	cmd := exec.Command(meowExecPath, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
@@ -125,7 +143,13 @@ func main() {
 		}
 	}()
 
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		_ = meowFile.Close()
+		os.Exit(1)
+	}
+	_ = meowFile.Close()
+
+	err = cmd.Wait()
 	if engCmd != nil && engCmd.Process != nil {
 		_ = engCmd.Process.Kill()
 	}
@@ -257,11 +281,17 @@ func buildStandaloneConfig(yamlText string) (string, []oneringOutbound) {
 		if netw == "" {
 			netw = "ws"
 		}
+		if strings.Contains(body, "v2ray-http-upgrade: true") {
+			netw = "httpupgrade"
+		}
 		path := extractField(body, "path")
 		if path == "" {
 			path = "/"
 		}
 		hostHdr := extractField(body, "Host")
+		if hostHdr == "" {
+			hostHdr = extractField(body, "host")
+		}
 		if hostHdr == "" {
 			hostHdr = realHost
 		}
