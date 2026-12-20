@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 func buildEngineJSON(nodes []oneringOutbound) []byte {
@@ -19,6 +20,10 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 			"protocol": "socks",
 			"settings": map[string]interface{}{"udp": true},
 		})
+
+		if n.network == "ws" && (strings.Contains(strings.ToLower(n.path), "hu") || strings.Contains(strings.ToLower(n.path), "httpupgrade")) {
+			n.network = "httpupgrade"
+		}
 
 		alpn := []string{"http/1.1"}
 		if n.network == "grpc" || n.network == "xhttp" || n.network == "splithttp" {
