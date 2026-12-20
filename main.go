@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -41,6 +42,9 @@ type oneringOutbound struct {
 }
 
 func main() {
+	_ = os.Setenv("GOMEMLIMIT", "24MiB")
+	_ = os.Setenv("GOGC", "30")
+
 	isTest := false
 	for _, a := range os.Args[1:] {
 		if a == "-t" || a == "--test" {
@@ -92,6 +96,7 @@ func main() {
 
 				if !isTest {
 					engCmd = exec.CommandContext(ctx, engBin, "run", "-c", engCfgPath)
+					engCmd.Env = append(os.Environ(), "GOMEMLIMIT=32MiB", "GOGC=30")
 					engCmd.Stdout = os.Stdout
 					engCmd.Stderr = os.Stderr
 					_ = engCmd.Start()
@@ -130,6 +135,32 @@ func main() {
 		}
 		os.Exit(1)
 	}
+}
+
+func resolveDirectIPv4(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return host
+	}
+	d := &net.Dialer{
+		Timeout: 5 * time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			return c.Control(func(fd uintptr) {
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, 666)
+			})
+		},
+	}
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return d.DialContext(ctx, "udp", "1.1.1.1:53")
+		},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if ips, err := r.LookupIP(ctx, "ip4", host); err == nil && len(ips) > 0 {
+		return ips[0].String()
+	}
+	return host
 }
 
 func extractField(body, key string) string {
@@ -212,6 +243,8 @@ func buildStandaloneConfig(yamlText string) (string, []oneringOutbound) {
 		if srv == "" {
 			srv = bugHost
 		}
+		srv = resolveDirectIPv4(srv)
+
 		prt := 443
 		if p, err := strconv.Atoi(extractField(body, "port")); err == nil && p > 0 {
 			prt = p
