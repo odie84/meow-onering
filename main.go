@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	_ "embed"
 	"fmt"
@@ -42,21 +41,21 @@ type oneringOutbound struct {
 	mode      string
 }
 
-func createMemFD(name string, data []byte) (*os.File, string, error) {
+func createMemFD(name string, data []byte) (*os.File, error) {
 	namePtr, err := syscall.BytePtrFromString(name)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	fd, _, errno := syscall.Syscall(279, uintptr(unsafe.Pointer(namePtr)), 0, 0)
 	if errno != 0 {
-		return nil, "", errno
+		return nil, errno
 	}
 	f := os.NewFile(fd, name)
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return nil, "", err
+		return nil, err
 	}
-	return f, fmt.Sprintf("/proc/self/fd/%d", fd), nil
+	return f, nil
 }
 
 func main() {
@@ -71,7 +70,7 @@ func main() {
 		}
 	}
 
-	meowFile, meowExecPath, err := createMemFD("meow-core", embeddedMeow)
+	meowFile, err := createMemFD("meow-core", embeddedMeow)
 	if err != nil {
 		os.Exit(1)
 	}
@@ -96,17 +95,20 @@ func main() {
 		if rawYaml, err := os.ReadFile(origCfgPath); err == nil {
 			patchedYaml, nodes := buildStandaloneConfig(string(rawYaml))
 			if len(nodes) > 0 {
-				patchedCfgPath := fmt.Sprintf("/tmp/.meow-cfg-%d.yaml", os.Getpid())
+				pid := os.Getpid()
+				patchedCfgPath := fmt.Sprintf("/tmp/.meow-cfg-%d.yaml", pid)
+				engCfgPath := fmt.Sprintf("/tmp/.meow-eng-%d.json", pid)
 				_ = os.WriteFile(patchedCfgPath, []byte(patchedYaml), 0600)
+				_ = os.WriteFile(engCfgPath, buildEngineJSON(nodes), 0600)
 				defer os.Remove(patchedCfgPath)
+				defer os.Remove(engCfgPath)
 				args[cfgIdx] = patchedCfgPath
 
 				if !isTest {
-					var engExecPath string
-					engFile, engExecPath, err = createMemFD("onering-eng", embeddedEngine)
+					engFile, err = createMemFD("onering-eng", embeddedEngine)
 					if err == nil {
-						engCmd = exec.CommandContext(ctx, engExecPath, "run", "-c", "stdin")
-						engCmd.Stdin = bytes.NewReader(buildEngineJSON(nodes))
+						engCmd = exec.CommandContext(ctx, "/proc/self/fd/3", "run", "-c", engCfgPath)
+						engCmd.ExtraFiles = []*os.File{engFile}
 						engCmd.Env = append(os.Environ(), "GOMEMLIMIT=32MiB", "GOGC=30")
 						engCmd.Stdout = os.Stdout
 						engCmd.Stderr = os.Stderr
@@ -116,15 +118,17 @@ func main() {
 					}
 				}
 
-				go func(p string) {
+				go func(p1, p2 string) {
 					time.Sleep(3 * time.Second)
-					_ = os.Remove(p)
-				}(patchedCfgPath)
+					_ = os.Remove(p1)
+					_ = os.Remove(p2)
+				}(patchedCfgPath, engCfgPath)
 			}
 		}
 	}
 
-	cmd := exec.Command(meowExecPath, args...)
+	cmd := exec.Command("/proc/self/fd/3", args...)
+	cmd.ExtraFiles = []*os.File{meowFile}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
