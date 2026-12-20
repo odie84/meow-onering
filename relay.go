@@ -124,8 +124,12 @@ func buildEngineJSON(nodes []oneringOutbound) []byte {
 	cfg := map[string]interface{}{
 		"log": map[string]string{"loglevel": "warning"},
 		"dns": map[string]interface{}{
-			"tag":     "dns-internal",
-			"servers": []string{"1.1.1.1", "8.8.8.8"},
+			"queryStrategy": "UseIPv4",
+			"servers": []map[string]interface{}{{
+				"address": "1.1.1.1",
+				"port":    53,
+				"sockopt": map[string]interface{}{"mark": 666},
+			}},
 		},
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
